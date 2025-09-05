@@ -4,6 +4,7 @@
 ;; description: A decentralized autonomous organization for managing solar energy production, distribution, and trading within neighborhoods
 
 (define-fungible-token energy-credits)
+(define-fungible-token carbon-credits)
 
 (define-constant contract-owner tx-sender)
 (define-constant err-owner-only (err u100))
@@ -16,12 +17,16 @@
 (define-constant err-proposal-not-passed (err u107))
 (define-constant err-not-producer (err u108))
 (define-constant err-invalid-rate (err u109))
+(define-constant err-insufficient-carbon-balance (err u110))
 
 (define-data-var next-member-id uint u1)
 (define-data-var next-proposal-id uint u1)
 (define-data-var base-energy-rate uint u100)
 (define-data-var total-energy-produced uint u0)
 (define-data-var total-energy-consumed uint u0)
+(define-data-var carbon-rate uint u50)
+(define-data-var total-carbon-saved uint u0)
+(define-data-var next-carbon-tx-id uint u1)
 
 (define-map members 
   { member-id: uint }
@@ -32,6 +37,8 @@
     energy-consumed: uint,
     credits-earned: uint,
     credits-spent: uint,
+    carbon-credits-earned: uint,
+    carbon-credits-spent: uint,
     active: bool,
     joined-block: uint
   }
@@ -75,6 +82,17 @@
 
 (define-data-var next-tx-id uint u1)
 
+(define-map carbon-transactions
+  { tx-id: uint }
+  {
+    from: principal,
+    to: principal,
+    amount: uint,
+    rate: uint,
+    timestamp: uint
+  }
+)
+
 (define-public (join-dao (member-type (string-ascii 10)))
   (let ((member-id (var-get next-member-id)))
     (asserts! (is-none (map-get? member-lookup { address: tx-sender })) err-not-member)
@@ -87,6 +105,8 @@
         energy-consumed: u0,
         credits-earned: u0,
         credits-spent: u0,
+        carbon-credits-earned: u0,
+        carbon-credits-spent: u0,
         active: true,
         joined-block: stacks-block-height
       }
@@ -101,17 +121,21 @@
   (let ((member-data (unwrap! (get-member-data tx-sender) err-not-member)))
     (asserts! (> amount u0) err-invalid-amount)
     (asserts! (get active member-data) err-not-member)
-    (let ((credits-to-mint (* amount (var-get base-energy-rate))))
+    (let ((credits-to-mint (* amount (var-get base-energy-rate)))
+          (carbon-credits-to-mint (* amount (var-get carbon-rate))))
       (try! (ft-mint? energy-credits credits-to-mint tx-sender))
+      (try! (ft-mint? carbon-credits carbon-credits-to-mint tx-sender))
       (map-set members
         { member-id: (unwrap-panic (get member-id (map-get? member-lookup { address: tx-sender }))) }
         (merge member-data {
           energy-produced: (+ (get energy-produced member-data) amount),
-          credits-earned: (+ (get credits-earned member-data) credits-to-mint)
+          credits-earned: (+ (get credits-earned member-data) credits-to-mint),
+          carbon-credits-earned: (+ (get carbon-credits-earned member-data) carbon-credits-to-mint)
         })
       )
       (var-set total-energy-produced (+ (var-get total-energy-produced) amount))
-      (ok credits-to-mint)
+      (var-set total-carbon-saved (+ (var-get total-carbon-saved) carbon-credits-to-mint))
+      (ok { energy-credits: credits-to-mint, carbon-credits: carbon-credits-to-mint })
     )
   )
 )
@@ -145,6 +169,49 @@
       )
       (var-set next-tx-id (+ tx-id u1))
       (var-set total-energy-consumed (+ (var-get total-energy-consumed) amount))
+      (ok tx-id)
+    )
+  )
+)
+
+(define-public (trade-carbon-credits (amount uint) (to principal) (rate uint))
+  (let ((seller-data (unwrap! (get-member-data tx-sender) err-not-member))
+        (buyer-data (unwrap! (get-member-data to) err-not-member)))
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (> rate u0) err-invalid-rate)
+    (asserts! (get active seller-data) err-not-member)
+    (asserts! (get active buyer-data) err-not-member)
+    (let ((total-cost (* amount rate))
+          (tx-id (var-get next-carbon-tx-id)))
+      (asserts! (>= (ft-get-balance carbon-credits tx-sender) amount) err-insufficient-carbon-balance)
+      (asserts! (>= (ft-get-balance energy-credits to) total-cost) err-insufficient-balance)
+      (try! (ft-transfer? carbon-credits amount tx-sender to))
+      (try! (ft-transfer? energy-credits total-cost to tx-sender))
+      (map-set members
+        { member-id: (unwrap-panic (get member-id (map-get? member-lookup { address: tx-sender }))) }
+        (merge seller-data {
+          credits-earned: (+ (get credits-earned seller-data) total-cost),
+          carbon-credits-spent: (+ (get carbon-credits-spent seller-data) amount)
+        })
+      )
+      (map-set members
+        { member-id: (unwrap-panic (get member-id (map-get? member-lookup { address: to }))) }
+        (merge buyer-data {
+          credits-spent: (+ (get credits-spent buyer-data) total-cost),
+          carbon-credits-earned: (+ (get carbon-credits-earned buyer-data) amount)
+        })
+      )
+      (map-set carbon-transactions
+        { tx-id: tx-id }
+        {
+          from: tx-sender,
+          to: to,
+          amount: amount,
+          rate: rate,
+          timestamp: stacks-block-height
+        }
+      )
+      (var-set next-carbon-tx-id (+ tx-id u1))
       (ok tx-id)
     )
   )
@@ -271,4 +338,34 @@
 
 (define-read-only (get-total-supply)
   (ft-get-supply energy-credits)
+)
+
+(define-read-only (get-carbon-stats)
+  {
+    total-carbon-saved: (var-get total-carbon-saved),
+    carbon-rate: (var-get carbon-rate),
+    total-carbon-supply: (ft-get-supply carbon-credits),
+    carbon-efficiency: (if (> (var-get total-energy-produced) u0)
+                        (/ (* (var-get total-carbon-saved) u100) (var-get total-energy-produced))
+                        u0)
+  }
+)
+
+(define-read-only (get-carbon-balance (address principal))
+  (ft-get-balance carbon-credits address)
+)
+
+(define-read-only (get-carbon-transaction (tx-id uint))
+  (map-get? carbon-transactions { tx-id: tx-id })
+)
+
+(define-read-only (get-environmental-impact)
+  {
+    total-carbon-saved: (var-get total-carbon-saved),
+    energy-produced: (var-get total-energy-produced),
+    carbon-per-energy-unit: (var-get carbon-rate),
+    community-impact-score: (if (> (get-member-count) u0)
+                              (/ (var-get total-carbon-saved) (get-member-count))
+                              u0)
+  }
 )
