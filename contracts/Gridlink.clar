@@ -369,3 +369,79 @@
                               u0)
   }
 )
+
+(define-data-var green-reward-period uint u144)
+(define-data-var green-bonus-rate uint u1)
+(define-data-var green-bonus-cap uint u1000000)
+(define-constant err-not-eligible (err u111))
+(define-constant err-already-claimed (err u112))
+
+(define-map green-claims
+  { member-id: uint }
+  { last-period: uint }
+)
+
+(define-read-only (green-current-period)
+  (/ stacks-block-height (var-get green-reward-period))
+)
+
+(define-read-only (green-can-claim (address principal))
+  (match (get-member-data address)
+    member-data
+      (let ((prod (get energy-produced member-data))
+            (cons (get energy-consumed member-data))
+            (mid (unwrap-panic (get member-id (map-get? member-lookup { address: address }))))
+            (period (green-current-period)))
+        (let ((surplus (if (> prod cons) (- prod cons) u0))
+              (last (default-to u0 (get last-period (map-get? green-claims { member-id: mid })))))
+          (and (> surplus u0) (> period last))
+        )
+      )
+    false
+  )
+)
+
+(define-read-only (green-preview (address principal))
+  (match (get-member-data address)
+    member-data
+      (let ((prod (get energy-produced member-data))
+            (cons (get energy-consumed member-data)))
+        (let ((surplus (if (> prod cons) (- prod cons) u0))
+              (raw (* surplus (var-get green-bonus-rate))))
+          {
+            surplus: surplus,
+            bonus: (if (> raw (var-get green-bonus-cap)) (var-get green-bonus-cap) raw)
+          }
+        )
+      )
+    { surplus: u0, bonus: u0 }
+  )
+)
+
+(define-public (green-claim)
+  (let ((member-data (unwrap! (get-member-data tx-sender) err-not-member))
+        (mid (unwrap-panic (get member-id (map-get? member-lookup { address: tx-sender }))))
+        (period (green-current-period))
+        (prod (get energy-produced member-data))
+        (cons (get energy-consumed member-data)))
+    (let ((surplus (if (> prod cons) (- prod cons) u0)))
+      (asserts! (> surplus u0) err-not-eligible)
+      (let ((last (default-to u0 (get last-period (map-get? green-claims { member-id: mid })))))
+        (asserts! (> period last) err-already-claimed)
+        (let ((raw (* surplus (var-get green-bonus-rate)))
+              (bonus (if (> raw (var-get green-bonus-cap)) (var-get green-bonus-cap) raw)))
+          (asserts! (> bonus u0) err-not-eligible)
+          (try! (ft-mint? carbon-credits bonus tx-sender))
+          (map-set members
+            { member-id: mid }
+            (merge member-data {
+              carbon-credits-earned: (+ (get carbon-credits-earned member-data) bonus)
+            })
+          )
+          (map-set green-claims { member-id: mid } { last-period: period })
+          (ok bonus)
+        )
+      )
+    )
+  )
+)
