@@ -169,6 +169,7 @@
       )
       (var-set next-tx-id (+ tx-id u1))
       (var-set total-energy-consumed (+ (var-get total-energy-consumed) amount))
+      (update-reputation tx-sender (var-get reputation-multiplier-transaction))
       (ok tx-id)
     )
   )
@@ -212,6 +213,8 @@
         }
       )
       (var-set next-carbon-tx-id (+ tx-id u1))
+      (update-reputation tx-sender (var-get reputation-multiplier-carbon))
+      (update-reputation to (var-get reputation-multiplier-carbon))
       (ok tx-id)
     )
   )
@@ -257,6 +260,7 @@
         (merge proposal { votes-against: (+ (get votes-against proposal) u1) })
       )
     )
+    (update-reputation tx-sender (var-get reputation-multiplier-voting))
     (ok true)
   )
 )
@@ -375,6 +379,52 @@
 (define-data-var green-bonus-cap uint u1000000)
 (define-constant err-not-eligible (err u111))
 (define-constant err-already-claimed (err u112))
+
+(define-map reputation-scores principal uint)
+
+(define-data-var reputation-multiplier-transaction uint u10)
+(define-data-var reputation-multiplier-time uint u5)
+(define-data-var reputation-multiplier-carbon uint u20)
+(define-data-var reputation-multiplier-voting uint u15)
+
+(define-constant err-invalid-authorization (err u403))
+(define-constant err-invalid-input (err u400))
+
+(define-private (update-reputation (member principal) (points uint))
+  (let ((current-score (default-to u0 (map-get? reputation-scores member))))
+    (map-set reputation-scores member (+ current-score points))
+  )
+)
+
+(define-read-only (get-member-reputation (member principal))
+  (default-to u0 (map-get? reputation-scores member))
+)
+
+(define-read-only (get-member-tier (member principal))
+  (let ((score (get-member-reputation member)))
+    (if (<= score u99)
+      "Bronze"
+      (if (<= score u249)
+        "Silver"
+        (if (<= score u499)
+          "Gold"
+          "Platinum"
+        )
+      )
+    )
+  )
+)
+
+(define-public (calculate-time-reputation (member principal) (days-in-dao uint))
+  (begin
+    (asserts! (is-eq tx-sender member) err-invalid-authorization)
+    (asserts! (> days-in-dao u0) err-invalid-input)
+    (let ((time-points (* days-in-dao (var-get reputation-multiplier-time))))
+      (update-reputation member time-points)
+      (ok time-points)
+    )
+  )
+)
 
 (define-map green-claims
   { member-id: uint }
